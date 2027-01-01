@@ -1,0 +1,127 @@
+# The relay image of this fork, for self-hosting. `main` stays a plain copy of
+# upstream, so this file lives on `master` only, under a name upstream is
+# unlikely to take. Upstream's own workflows are switched off in the repository
+# settings and their files are left untouched, so pulling stays conflict free.
+#
+# Derived from the relay part of docker.yml, with the same Dockerfile and pinned
+# actions. Left out: arm64 and debug images, the push gateway, and the wait for
+# upstream's CI, which does not run here.
+#
+# A pull request to `master` builds the image and tries it out. A push to
+# `master` also publishes it:
+#   ghcr.io/<owner>/buzz:<version>, :sha-<commit>, :latest
+# <version> is `git describe` against upstream's relay-v* tags.
+name: Fork images
+
+on:
+  pull_request:
+    branches: [master]
+    paths-ignore: ["docs/**"]
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**"]
+
+permissions: {}
+
+# Named explicitly, because only then does a failure inside a pipe count.
+defaults:
+  run:
+    shell: bash
+
+# Never cancel a push: publishing must not stop halfway.
+concurrency:
+  group: fork-images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/buzz
+  CANDIDATE: buzz:candidate
+
+jobs:
+  relay:
+    name: Relay image
+    runs-on: ubuntu-24.04
+    # The first build has no cache and compiles every dependency.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Name the version
+        id: version
+        run: |
+          git fetch --quiet https://github.com/block/buzz.git 'refs/tags/relay-v*:refs/tags/relay-v*'
+          version=$(git describe --tags --match 'relay-v[0-9]*' --abbrev=12)
+          echo "version=${version#relay-v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          # Rust compiles run out of memory on this runner with the default of 4.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The cache is about 3 GB, too much for the 10 GB that a repository gets
+      # for all its Actions caches, so it goes to the registry.
+      - name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.CANDIDATE }}
+          # GHCR links the package to the repository named in `source`.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          build-args: |
+            BUZZ_SOURCE_SHA=${{ github.sha }}
+            BUZZ_BUILD_ID=github-actions:${{ github.run_id }}:${{ github.run_attempt }}
+            BUZZ_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}-buildcache:amd64
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}-buildcache:amd64,mode=max,compression=zstd', env.IMAGE) || '' }}
+
+      # The same services as on a real server: migrations, storage and web pages
+      # have to work before anything is published.
+      - name: Try the image with the self-hosting stack
+        working-directory: deploy/compose
+        run: |
+          owner=$(docker run --rm --entrypoint buzz-admin "$CANDIDATE" generate-key | awk '/^Public key:/ {print $3}')
+          sed -e "s/^BUZZ_IMAGE=.*/BUZZ_IMAGE=$CANDIDATE/" \
+            -e "s/CHANGE_ME_OWNER_PUBKEY_HEX/$owner/" \
+            -e "s/CHANGE_ME[A-Z0-9_]*/$(openssl rand -hex 32)/" \
+            .env.example > .env
+          ./run.sh start || { ./run.sh status; docker compose logs --tail 100 relay; exit 1; }
+          ask() { curl --fail --silent --show-error --header 'Host: buzz.example.com' "$@"; }
+          ask --header 'Accept: application/nostr+json' http://127.0.0.1:3000/ |
+            jq --exit-status --arg commit "$GITHUB_SHA" '.source_sha == $commit'
+          ask http://127.0.0.1:3000/invite/example | grep '<title>'
+          docker compose exec --no-TTY relay buzz-admin list-members
+
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for tag in "$VERSION" "sha-${GITHUB_SHA::12}" latest; do
+            docker tag "$CANDIDATE" "$IMAGE:$tag"
+            docker push --quiet "$IMAGE:$tag"
+          done
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq --raw-output --exit-status .digest)
+          printf 'Published `%s:%s`\n\nDeploy this one:\n\n```\n%s@%s\n```\n' "$IMAGE" "$VERSION" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
